@@ -389,8 +389,10 @@ async def _stream_job(job_id: str) -> AsyncGenerator[str, None]:
         return
 
     # Poll for new results until job finishes
+    heartbeat = 0
     while True:
         await asyncio.sleep(0.5)
+        heartbeat += 1
 
         new_rows = await asyncio.to_thread(_db_get_places, job_id, sent)
         for row in new_rows:
@@ -406,6 +408,13 @@ async def _stream_job(job_id: str) -> AsyncGenerator[str, None]:
                 "current": job["fetched"],
                 "total": job["total"],
                 "message": f"Fetched {job['fetched']} / {job['total']}",
+            })
+        elif heartbeat % 10 == 0:
+            # Phase 1 still running — send a heartbeat every ~5s so the client knows we're alive
+            yield _sse("progress", {
+                "current": 0,
+                "total": 0,
+                "message": "Searching for places, this may take a while...",
             })
 
         if job["status"] == "done":

@@ -82,6 +82,7 @@ export default function App() {
       const d = JSON.parse(e.data)
       setProgress({ current: d.current, total: d.total })
       setStatusMsg(d.message)
+      setError(null)
     })
 
     es.addEventListener('done', (e) => {
