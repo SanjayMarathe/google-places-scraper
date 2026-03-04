@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import time
-from pathlib import Path
 from typing import AsyncGenerator, Dict, List, Optional
 
 import googlemaps
@@ -13,13 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-load_dotenv(dotenv_path=Path(__file__).parent.parent / "grangou" / ".env")
+load_dotenv()  # reads .env from cwd — place your .env next to this file on the server
 
 app = FastAPI(title="Google Places Scraper API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -1,5 +1,7 @@
 import { useState } from 'react'
 
+const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
+
 const CSV_COLUMNS = [
   'name', 'formatted_address', 'international_phone_number',
   'website', 'place_id', 'rating', 'user_ratings_total',
@@ -43,7 +45,7 @@ export default function App() {
     setProgress({ current: 0, total: 0 })
 
     try {
-      const res = await fetch('http://localhost:8000/scrape', {
+      const res = await fetch(`${API_URL}/scrape`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ location, max_results: Number(maxResults) }),
