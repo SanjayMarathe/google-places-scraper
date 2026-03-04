@@ -289,6 +289,16 @@ async def _worker() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    # Orphaned jobs from a previous server run can never complete — mark them as error
+    con = sqlite3.connect(DB_PATH)
+    try:
+        con.execute(
+            "UPDATE jobs SET status='error', error_msg='Server restarted' "
+            "WHERE status IN ('running', 'queued')"
+        )
+        con.commit()
+    finally:
+        con.close()
     task = asyncio.create_task(_worker())
     yield
     task.cancel()

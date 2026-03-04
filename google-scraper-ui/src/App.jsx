@@ -113,6 +113,12 @@ export default function App() {
     }
   }, [fetchJobs])
 
+  // Keep jobs list fresh
+  useEffect(() => {
+    const id = setInterval(fetchJobs, 5000)
+    return () => clearInterval(id)
+  }, [fetchJobs])
+
   // On mount: restore saved job or just refresh job list
   useEffect(() => {
     fetchJobs()
@@ -177,6 +183,17 @@ export default function App() {
     }
   }
 
+  function disconnect() {
+    if (esRef.current) { esRef.current.close(); esRef.current = null }
+    localStorage.removeItem('jobId')
+    setJobId(null)
+    setJobStatus(null)
+    setLoading(false)
+    setStatusMsg('')
+    setProgress({ current: 0, total: 0 })
+    setError(null)
+  }
+
   const progressPct = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0
 
   return (
@@ -210,7 +227,7 @@ export default function App() {
                 required
               />
             </div>
-            <div className="flex items-end">
+            <div className="flex items-end gap-2">
               <button
                 type="submit"
                 disabled={loading}
@@ -218,6 +235,15 @@ export default function App() {
               >
                 {loading ? 'Running…' : 'Scrape'}
               </button>
+              {(loading || jobId) && (
+                <button
+                  type="button"
+                  onClick={disconnect}
+                  className="bg-gray-200 hover:bg-gray-300 text-gray-700 font-medium px-4 py-2 rounded-lg text-sm transition-colors"
+                >
+                  New Job
+                </button>
+              )}
             </div>
           </div>
         </form>
