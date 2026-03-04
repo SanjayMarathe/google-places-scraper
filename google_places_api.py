@@ -2,27 +2,23 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import AsyncGenerator, Dict, List, Optional
 
 import googlemaps
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 load_dotenv()  # reads .env from cwd — place your .env next to this file on the server
 
-app = FastAPI(title="Google Places Scraper API")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.db")
 GOOGLE_PAGE_LIMIT = 3
 GOOGLE_PAGE_DELAY_SEC = 2.0
 
@@ -118,80 +114,316 @@ def fetch_place_details(
     }
 
 
-def _event(payload: dict) -> str:
-    return f"data: {json.dumps(payload)}\n\n"
+# ---- DB ----
+
+def init_db() -> None:
+    con = sqlite3.connect(DB_PATH)
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            location TEXT,
+            max_results INTEGER,
+            status TEXT,
+            created_at TEXT,
+            total INTEGER DEFAULT 0,
+            fetched INTEGER DEFAULT 0,
+            error_msg TEXT
+        );
+        CREATE TABLE IF NOT EXISTS places (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT,
+            name TEXT,
+            formatted_address TEXT,
+            international_phone_number TEXT,
+            website TEXT,
+            place_id TEXT,
+            rating REAL,
+            user_ratings_total INTEGER
+        );
+    """)
+    con.close()
 
 
-class ScrapeRequest(BaseModel):
-    location: str = "Los Angeles, CA"
-    max_results: int = 60
+def _db_get_job(job_id: str) -> Optional[Dict]:
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        con.close()
 
 
-async def scrape_stream(location: str, max_results: int) -> AsyncGenerator[str, None]:
+def _db_list_jobs() -> List[Dict]:
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT id, location, max_results, status, created_at, total, fetched, error_msg "
+            "FROM jobs ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _db_update_job(job_id: str, **kwargs) -> None:
+    sets = ", ".join(f"{k} = ?" for k in kwargs)
+    vals = list(kwargs.values()) + [job_id]
+    con = sqlite3.connect(DB_PATH)
+    try:
+        con.execute(f"UPDATE jobs SET {sets} WHERE id = ?", vals)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _db_insert_place(job_id: str, place: Dict) -> None:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        con.execute(
+            "INSERT INTO places "
+            "(job_id, name, formatted_address, international_phone_number, "
+            "website, place_id, rating, user_ratings_total) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                place.get("name"),
+                place.get("formatted_address"),
+                place.get("international_phone_number"),
+                place.get("website"),
+                place.get("place_id"),
+                place.get("rating"),
+                place.get("user_ratings_total"),
+            ),
+        )
+        con.execute("UPDATE jobs SET fetched = fetched + 1 WHERE id = ?", (job_id,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _db_get_places(job_id: str, offset: int = 0) -> List[Dict]:
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT name, formatted_address, international_phone_number, website, "
+            "place_id, rating, user_ratings_total "
+            "FROM places WHERE job_id = ? ORDER BY id LIMIT -1 OFFSET ?",
+            (job_id, offset),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+# ---- Worker ----
+
+job_queue: asyncio.Queue = asyncio.Queue()
+
+
+async def _run_job(job_id: str) -> None:
+    await asyncio.to_thread(_db_update_job, job_id, status="running")
+
     gmaps_key = os.getenv("GOOGLE_MAPS_API_KEY")
     if not gmaps_key:
-        yield _event({"type": "error", "message": "Missing GOOGLE_MAPS_API_KEY in environment."})
+        await asyncio.to_thread(
+            _db_update_job, job_id,
+            status="error", error_msg="Missing GOOGLE_MAPS_API_KEY in environment."
+        )
         return
 
     try:
         gmaps_client = googlemaps.Client(key=gmaps_key)
+        job = await asyncio.to_thread(_db_get_job, job_id)
+        location = job["location"]
+        max_results = job["max_results"]
         areas = _get_search_areas(location, max_results)
 
-        # --- Phase 1: collect place IDs ---
+        # Phase 1: collect place IDs
         if len(areas) == 1:
-            yield _event({"type": "status", "message": f"Searching for restaurants in {location}..."})
             places = await asyncio.to_thread(fetch_places, gmaps_client, areas[0], max_results)
-            yield _event({"type": "status", "message": f"Found {len(places)} places. Starting detail fetch..."})
         else:
-            # Multi-area: stream per-area progress
-            seen_place_ids: set = set()
+            seen: set = set()
             places: List[Dict] = []
-            for i, area in enumerate(areas, 1):
+            for area in areas:
                 if len(places) >= max_results:
                     break
-                yield _event({
-                    "type": "status",
-                    "message": f"Searching area {i}/{len(areas)}: {area}  ({len(places)} found so far)",
-                })
                 batch = await asyncio.to_thread(fetch_places, gmaps_client, area, 60)
-                for place in batch:
-                    pid = place.get("place_id")
-                    if pid and pid not in seen_place_ids:
-                        seen_place_ids.add(pid)
-                        places.append(place)
+                for p in batch:
+                    pid = p.get("place_id")
+                    if pid and pid not in seen:
+                        seen.add(pid)
+                        places.append(p)
                         if len(places) >= max_results:
                             break
             places = places[:max_results]
-            yield _event({"type": "status", "message": f"Collected {len(places)} unique places. Fetching details..."})
 
-        # --- Phase 2: fetch details for each place ---
-        total = len(places)
-        for i, place in enumerate(places, 1):
-            place_id = place.get("place_id")
-            if not place_id:
+        await asyncio.to_thread(_db_update_job, job_id, total=len(places))
+
+        # Phase 2: fetch details for each place
+        for place in places:
+            pid = place.get("place_id")
+            if not pid:
                 continue
-            details = await asyncio.to_thread(fetch_place_details, gmaps_client, place_id)
-            yield _event({"type": "place", "data": details})
-            yield _event({
-                "type": "progress",
-                "current": i,
-                "total": total,
-                "message": f"Fetched details {i} / {total}",
-            })
+            details = await asyncio.to_thread(fetch_place_details, gmaps_client, pid)
+            await asyncio.to_thread(_db_insert_place, job_id, details)
 
-        yield _event({"type": "done", "total": total})
+        await asyncio.to_thread(_db_update_job, job_id, status="done")
 
     except Exception as exc:
-        yield _event({"type": "error", "message": str(exc)})
+        await asyncio.to_thread(_db_update_job, job_id, status="error", error_msg=str(exc))
 
 
-@app.post("/scrape")
-async def scrape(req: ScrapeRequest) -> StreamingResponse:
+async def _worker() -> None:
+    while True:
+        job_id = await job_queue.get()
+        try:
+            await _run_job(job_id)
+        finally:
+            job_queue.task_done()
+
+
+# ---- Lifespan ----
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    task = asyncio.create_task(_worker())
+    yield
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+app = FastAPI(title="Google Places Scraper API", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---- Endpoints ----
+
+class JobRequest(BaseModel):
+    location: str = "Los Angeles, CA"
+    max_results: int = 60
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+@app.post("/jobs", status_code=201)
+async def create_job(req: JobRequest):
+    job_id = str(uuid.uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(DB_PATH)
+    try:
+        con.execute(
+            "INSERT INTO jobs (id, location, max_results, status, created_at) VALUES (?,?,?,?,?)",
+            (job_id, req.location, req.max_results, "queued", created_at),
+        )
+        con.commit()
+    finally:
+        con.close()
+    await job_queue.put(job_id)
+    return {"job_id": job_id}
+
+
+@app.get("/jobs")
+async def list_jobs():
+    return await asyncio.to_thread(_db_list_jobs)
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = await asyncio.to_thread(_db_get_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+async def _stream_job(job_id: str) -> AsyncGenerator[str, None]:
+    # Replay all stored places so reconnecting clients catch up instantly
+    sent = 0
+    rows = await asyncio.to_thread(_db_get_places, job_id, 0)
+    for row in rows:
+        yield _sse("place", row)
+        sent += 1
+
+    job = await asyncio.to_thread(_db_get_job, job_id)
+    if not job:
+        yield _sse("job_error", {"message": "Job not found"})
+        return
+
+    # Emit current progress snapshot
+    if job["total"] > 0:
+        yield _sse("progress", {
+            "current": job["fetched"],
+            "total": job["total"],
+            "message": f"Fetched {job['fetched']} / {job['total']}",
+        })
+
+    # Handle terminal states immediately
+    if job["status"] == "done":
+        yield _sse("done", {"total": job["fetched"]})
+        return
+    if job["status"] == "error":
+        yield _sse("job_error", {"message": job.get("error_msg") or "Unknown error"})
+        return
+
+    # Poll for new results until job finishes
+    while True:
+        await asyncio.sleep(0.5)
+
+        new_rows = await asyncio.to_thread(_db_get_places, job_id, sent)
+        for row in new_rows:
+            yield _sse("place", row)
+            sent += 1
+
+        job = await asyncio.to_thread(_db_get_job, job_id)
+        if not job:
+            break
+
+        if job["total"] > 0:
+            yield _sse("progress", {
+                "current": job["fetched"],
+                "total": job["total"],
+                "message": f"Fetched {job['fetched']} / {job['total']}",
+            })
+
+        if job["status"] == "done":
+            yield _sse("done", {"total": job["fetched"]})
+            break
+        if job["status"] == "error":
+            yield _sse("job_error", {"message": job.get("error_msg") or "Unknown error"})
+            break
+
+
+@app.get("/jobs/{job_id}/stream")
+async def stream_job(job_id: str):
+    job = await asyncio.to_thread(_db_get_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
     return StreamingResponse(
-        scrape_stream(req.location, req.max_results),
+        _stream_job(job_id),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/jobs/{job_id}/results")
+async def get_results(job_id: str):
+    job = await asyncio.to_thread(_db_get_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return await asyncio.to_thread(_db_get_places, job_id, 0)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 
@@ -7,7 +7,7 @@ const CSV_COLUMNS = [
   'website', 'place_id', 'rating', 'user_ratings_total',
 ]
 
-function downloadCSV(data) {
+function buildCSV(data) {
   const escape = (val) => {
     if (val == null) return ''
     const str = String(val)
@@ -17,7 +17,14 @@ function downloadCSV(data) {
   }
   const header = CSV_COLUMNS.join(',')
   const rows = data.map((row) => CSV_COLUMNS.map((col) => escape(row[col])).join(','))
-  const csv = [header, ...rows].join('\n')
+  return [header, ...rows].join('\n')
+}
+
+async function downloadJobCSV(jobId) {
+  const res = await fetch(`${API_URL}/jobs/${jobId}/results`)
+  if (!res.ok) throw new Error(`Server error: ${res.status}`)
+  const data = await res.json()
+  const csv = buildCSV(data)
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -27,70 +34,146 @@ function downloadCSV(data) {
   URL.revokeObjectURL(url)
 }
 
+const STATUS_BADGE = {
+  queued:  'bg-yellow-100 text-yellow-800',
+  running: 'bg-blue-100 text-blue-800',
+  done:    'bg-green-100 text-green-800',
+  error:   'bg-red-100 text-red-800',
+}
+
 export default function App() {
   const [location, setLocation] = useState('Los Angeles, CA')
   const [maxResults, setMaxResults] = useState(60)
-  const [results, setResults] = useState([])
+
+  // Job tracking — server owns the data
+  const [jobId, setJobId] = useState(() => localStorage.getItem('jobId') || null)
+  const [jobStatus, setJobStatus] = useState(null)  // queued | running | done | error
+  const [jobs, setJobs] = useState([])
+
+  // Live UI state
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState(null)
   const [statusMsg, setStatusMsg] = useState('')
   const [progress, setProgress] = useState({ current: 0, total: 0 })
+  const [error, setError] = useState(null)
+
+  const esRef = useRef(null)
+
+  const fetchJobs = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/jobs`)
+      if (res.ok) setJobs(await res.json())
+    } catch { /* server might be offline */ }
+  }, [])
+
+  const connectToJob = useCallback((id) => {
+    if (esRef.current) {
+      esRef.current.close()
+      esRef.current = null
+    }
+
+    setLoading(true)
+    setError(null)
+    setStatusMsg('Connecting to job stream…')
+
+    const es = new EventSource(`${API_URL}/jobs/${id}/stream`)
+    esRef.current = es
+
+    es.addEventListener('progress', (e) => {
+      const d = JSON.parse(e.data)
+      setProgress({ current: d.current, total: d.total })
+      setStatusMsg(d.message)
+    })
+
+    es.addEventListener('done', (e) => {
+      const d = JSON.parse(e.data)
+      setStatusMsg(`Done — ${d.total} places fetched.`)
+      setJobStatus('done')
+      setLoading(false)
+      es.close()
+      esRef.current = null
+      fetchJobs()
+    })
+
+    es.addEventListener('job_error', (e) => {
+      const d = JSON.parse(e.data)
+      setError(d.message)
+      setJobStatus('error')
+      setLoading(false)
+      es.close()
+      esRef.current = null
+      fetchJobs()
+    })
+
+    es.onerror = () => {
+      // Only fires if connection dropped before job finished (done/job_error close es first)
+      setError('Lost connection to server. Use "Watch" below to reconnect.')
+      setLoading(false)
+      es.close()
+      esRef.current = null
+    }
+  }, [fetchJobs])
+
+  // On mount: restore saved job or just refresh job list
+  useEffect(() => {
+    fetchJobs()
+
+    const savedId = localStorage.getItem('jobId')
+    if (!savedId) return
+
+    fetch(`${API_URL}/jobs/${savedId}`)
+      .then((r) => {
+        if (!r.ok) {
+          // Job gone (server reset etc.) — clear storage
+          localStorage.removeItem('jobId')
+          setJobId(null)
+          return
+        }
+        return r.json()
+      })
+      .then((job) => {
+        if (!job) return
+        setJobStatus(job.status)
+        setProgress({ current: job.fetched, total: job.total })
+        if (job.status === 'done') {
+          setStatusMsg(`Done — ${job.fetched} places fetched.`)
+        } else if (job.status === 'error') {
+          setError(job.error_msg || 'Job failed.')
+        } else {
+          // queued or running — connect to live stream
+          connectToJob(savedId)
+        }
+      })
+      .catch(() => {})
+
+    return () => esRef.current?.close()
+  }, []) // intentionally run once on mount only
 
   async function handleScrape(e) {
     e.preventDefault()
-    setLoading(true)
     setError(null)
-    setResults([])
-    setStatusMsg('Connecting...')
     setProgress({ current: 0, total: 0 })
+    setStatusMsg('')
+    setJobStatus('queued')
 
     try {
-      const res = await fetch(`${API_URL}/scrape`, {
+      const res = await fetch(`${API_URL}/jobs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ location, max_results: Number(maxResults) }),
       })
-
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}))
         throw new Error(detail?.detail || `Server error: ${res.status}`)
       }
-
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() // keep any incomplete line
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue
-          let msg
-          try { msg = JSON.parse(line.slice(6)) } catch { continue }
-
-          if (msg.type === 'status') {
-            setStatusMsg(msg.message)
-          } else if (msg.type === 'progress') {
-            setStatusMsg(msg.message)
-            setProgress({ current: msg.current, total: msg.total })
-          } else if (msg.type === 'place') {
-            setResults((prev) => [...prev, msg.data])
-          } else if (msg.type === 'done') {
-            setStatusMsg(`Done — ${msg.total} places fetched.`)
-            setLoading(false)
-          } else if (msg.type === 'error') {
-            throw new Error(msg.message)
-          }
-        }
-      }
+      const { job_id } = await res.json()
+      setJobId(job_id)
+      localStorage.setItem('jobId', job_id)
+      connectToJob(job_id)
+      fetchJobs()
     } catch (err) {
-      setError(err.message || 'Failed to connect to scraper server.')
+      setError(err.message || 'Failed to start job.')
       setLoading(false)
+      setJobStatus(null)
     }
   }
 
@@ -133,7 +216,7 @@ export default function App() {
                 disabled={loading}
                 className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium px-6 py-2 rounded-lg text-sm transition-colors"
               >
-                {loading ? 'Scraping...' : 'Scrape'}
+                {loading ? 'Running…' : 'Scrape'}
               </button>
             </div>
           </div>
@@ -167,10 +250,13 @@ export default function App() {
               </div>
             )}
 
-            {results.length > 0 && (
-              <p className="text-xs text-gray-400 mt-2">
-                {results.length.toLocaleString()} result{results.length !== 1 ? 's' : ''} so far
-              </p>
+            {jobStatus === 'done' && jobId && (
+              <button
+                onClick={() => downloadJobCSV(jobId).catch((err) => setError(err.message))}
+                className="mt-3 bg-green-600 hover:bg-green-700 text-white text-sm font-medium px-4 py-1.5 rounded-lg transition-colors"
+              >
+                Download CSV
+              </button>
             )}
           </div>
         )}
@@ -182,50 +268,52 @@ export default function App() {
           </div>
         )}
 
-        {/* Results table */}
-        {results.length > 0 && (
+        {/* Jobs list */}
+        {jobs.length > 0 && (
           <div className="bg-white rounded-xl shadow overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
-              <span className="text-sm font-medium text-gray-700">
-                <span className="text-blue-600 font-bold">{results.length.toLocaleString()}</span> results
-                {loading && <span className="text-gray-400 font-normal"> (streaming...)</span>}
-              </span>
-              <button
-                onClick={() => downloadCSV(results)}
-                className="bg-green-600 hover:bg-green-700 text-white text-sm font-medium px-4 py-1.5 rounded-lg transition-colors"
-              >
-                Download CSV
-              </button>
+            <div className="px-6 py-4 border-b border-gray-100">
+              <span className="text-sm font-medium text-gray-700">Past Jobs</span>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-gray-50 text-gray-600 text-xs uppercase">
-                  <tr>
-                    <th className="px-4 py-3">Name</th>
-                    <th className="px-4 py-3">Address</th>
-                    <th className="px-4 py-3">Phone</th>
-                    <th className="px-4 py-3">Website</th>
-                    <th className="px-4 py-3">Rating</th>
-                    <th className="px-4 py-3">Reviews</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {results.map((row, i) => (
-                    <tr key={row.place_id || i} className="hover:bg-gray-50">
-                      <td className="px-4 py-3 font-medium text-gray-800 whitespace-nowrap">{row.name || '—'}</td>
-                      <td className="px-4 py-3 text-gray-600 max-w-xs truncate">{row.formatted_address || '—'}</td>
-                      <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{row.international_phone_number || '—'}</td>
-                      <td className="px-4 py-3 max-w-xs truncate">
-                        {row.website
-                          ? <a href={row.website} target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">{row.website}</a>
-                          : '—'}
-                      </td>
-                      <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{row.rating != null ? `${row.rating} ★` : '—'}</td>
-                      <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{row.user_ratings_total != null ? row.user_ratings_total.toLocaleString() : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="divide-y divide-gray-100">
+              {jobs.map((job) => (
+                <div key={job.id} className="px-6 py-4 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-gray-800 truncate">{job.location}</p>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      {job.fetched.toLocaleString()}{job.total ? `/${job.total.toLocaleString()}` : ''} results
+                      {' · '}{job.created_at?.slice(0, 19).replace('T', ' ')} UTC
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${STATUS_BADGE[job.status] ?? 'bg-gray-100 text-gray-700'}`}>
+                      {job.status}
+                    </span>
+                    {job.status === 'done' && (
+                      <button
+                        onClick={() => downloadJobCSV(job.id).catch((err) => setError(err.message))}
+                        className="bg-green-600 hover:bg-green-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors"
+                      >
+                        CSV
+                      </button>
+                    )}
+                    {(job.status === 'running' || job.status === 'queued') && (
+                      <button
+                        onClick={() => {
+                          setJobId(job.id)
+                          localStorage.setItem('jobId', job.id)
+                          setError(null)
+                          setProgress({ current: job.fetched, total: job.total })
+                          setJobStatus(job.status)
+                          connectToJob(job.id)
+                        }}
+                        className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors"
+                      >
+                        Watch
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
